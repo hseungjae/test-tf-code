@@ -1,0 +1,15 @@
+# console-to-code 설정. 콘솔에서 만든 리소스를 이 루트에, 이 레포의 모듈 폴더 형식대로 넣는다.
+# 넣지 못하면 imported/<계정>/<범위>/ 아래 별도 루트에 만든다.
+# 형식: https://github.com/hseungjae/clickops-codifier/blob/main/docs/module-mode.md
+
+[[roots]]
+path       = "."                               # 루트 폴더 (provider.tf, main.tf가 있는 곳)
+state_key  = "test-tf-code/terraform.tfstate"  # provider.tf의 backend key와 같아야 한다
+scopes     = ["ap-northeast-2", "global"]      # global = IAM 같은 글로벌 서비스
+prefix_var = "prefix"                          # 이름이 "clickops-"로 시작하면 "${var.prefix}-"로 바꾼다
+
+# 리소스 타입 → 모듈 폴더. 적지 않으면 아래 기본값을 쓴다.
+# [module_dirs]
+# sg  = ["aws_security_group", "aws_vpc_security_group_*_rule"]
+# s3  = ["aws_s3_bucket", "aws_s3_bucket_*"]
+# iam = ["aws_iam_*"]
