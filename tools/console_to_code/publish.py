@@ -145,7 +145,8 @@ def open_pr(change: dict, result: dict, repo_root: Path) -> str:
         run(["git", "add", "--", *result["changed_files"]], repo_root)
     else:
         root = result["root"]
-        run(["git", "add", "--", root, f":(exclude){root}/.terraform", f":(exclude){root}/tfplan"], repo_root)
+        # .terraform·tfplan은 .gitignore가 거른다. exclude로 이름을 직접 적으면 git add가 오류를 낸다.
+        run(["git", "add", "--", root], repo_root)
     run(["git", "-c", f"user.name={BOT_NAME}", "-c", f"user.email={BOT_EMAIL}", "commit", "-m",
          f"console-to-code: 콘솔에서 만든 리소스 가져오기 ({change['change_id']})"], repo_root)
     run(["git", "push", "origin", branch], repo_root)
