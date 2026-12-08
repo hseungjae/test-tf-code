@@ -6,8 +6,12 @@
 result.json의 status:
   ok           plan이 '전부 import, 변경 없음'이고 lint도 통과 → 일반 PR
   needs_human  자동으로 끝내지 못함 → draft PR로 사람에게 넘김
-  skipped      처리할 리소스가 없음 (이미 코드로 관리 중)
+  manual       가져올 리소스를 하나도 확정하지 못함 → PR 없이 바꾼 사람에게 "직접 옮겨야 함" 알림
+  skipped      처리할 리소스가 없음 (이미 코드로 관리 중이거나 새 리소스가 아님)
   failed       코드를 만들지 못함 → PR 없이 Slack으로만 알림
+
+변경 이벤트의 events(HANDLERS에 없는 생성 이벤트)는 먼저 Claude로 타입과 import ID를 추론하고
+resolve.py로 검증한 뒤, 임시 루트에서 import가 되는지 시험해 통과한 것만 리소스에 더한다.
 
 코드를 넣는 곳:
   module    레포에 .console-to-code.toml이 있으면 기존 루트에, 그 레포의 모듈 폴더 형식대로 넣는다
@@ -35,9 +39,11 @@ import cleanup as llm  # noqa: E402
 import config  # noqa: E402
 import hclutil  # noqa: E402
 import placement  # noqa: E402
+import resolve  # noqa: E402
 import verify  # noqa: E402
 
 MAX_ATTEMPTS = int(os.environ.get("CONSOLE_TO_CODE_MAX_ATTEMPTS", "3"))
+INFER_ATTEMPTS = 3  # 타입·ID 추론: 처음 1회 + 검증 문제로 다시 묻기 2회
 ROOT_PREFIX = os.environ.get("CONSOLE_TO_CODE_ROOT", "imported")
 PLAN_ARGS = ["plan", "-input=false", "-lock=false", "-no-color", "-out=tfplan"]
 EXCERPT_CHARS = 6000
@@ -199,8 +205,11 @@ def style_sample(repo_root: Path, root: Path, own_files: Set[str]) -> Optional[s
 
 
 def codify(change: dict, repo_root: Path, result: dict) -> None:
+    result.setdefault("manual", [])
+    result.setdefault("not_new", [])
     todo = [r for r in change["resources"] if not r.get("managed")]
-    if not todo:
+    events = change.get("events") or []  # v1 변경 이벤트에는 없다
+    if not todo and not events:
         result["status"] = "skipped"
         return
 
@@ -209,6 +218,12 @@ def codify(change: dict, repo_root: Path, result: dict) -> None:
         raise Failed(f"계정 또는 범위 값이 올바르지 않음: {account} / {scope}")
     if not re.fullmatch(r"chg-\d{8}-\d{6}-[0-9a-f]{6}", stem):
         raise Failed(f"change_id 형식이 올바르지 않음: {stem}")
+
+    if events:
+        todo += resolve_events(change, todo, repo_root, result)
+    if not todo:
+        result["status"] = "manual" if result["manual"] else "skipped"
+        return
 
     # 설정 파일이 있으면 기존 루트에 모듈로 넣어 보고, 안 되면 imported/ 방식으로 만든다.
     try:
@@ -228,6 +243,222 @@ def codify(change: dict, repo_root: Path, result: dict) -> None:
     codify_imported(change, todo, repo_root, result)
 
 
+def resource_entry(address: str, import_id: str, todo: List[dict]) -> dict:
+    """결과의 리소스 한 줄. Claude가 추론한 리소스면 근거 이벤트를 붙인다."""
+    tf_type = address.split("[", 1)[0].split(".")[-2]
+    entry = {"address": address, "import_id": import_id}
+    source = next((r for r in todo if r["tf_type"] == tf_type and r["import_id"] == import_id), {})
+    if source.get("inferred"):
+        entry.update(inferred=True, event_name=source.get("event_name", ""))
+    return entry
+
+
+# --- HANDLERS 밖의 이벤트: 타입·import ID 추론 --------------------------------------
+
+def _event_entry(ev: dict, reason: str) -> dict:
+    return {"event_id": ev.get("eventID", ""), "event_name": ev.get("eventName", ""), "reason": reason}
+
+
+def lookup_event(event_id: str, region: str) -> Optional[dict]:
+    """eventID로 Event history에서 원본 이벤트를 찾는다. 없으면 None."""
+    import boto3  # type: ignore
+
+    client = boto3.client("cloudtrail", region_name=region)
+    found = client.lookup_events(
+        LookupAttributes=[{"AttributeKey": "EventId", "AttributeValue": event_id}], MaxResults=1).get("Events") or []
+    return json.loads(found[0]["CloudTrailEvent"]) if found else None
+
+
+def fill_events(events: List[dict], scope: str, result: dict) -> List[dict]:
+    """크기 때문에 ID만 온 이벤트(truncated)는 Event history에서 원본을 찾아 채운다."""
+    full: List[dict] = []
+    for ev in events:
+        if not ev.get("truncated"):
+            full.append(ev)
+            continue
+        region = ev.get("awsRegion") or ("us-east-1" if scope == "global" else scope)
+        try:
+            record = lookup_event(ev["eventID"], region)
+        except Exception as e:  # 권한·네트워크 문제. 이 이벤트만 사람에게 넘긴다.
+            record = None
+            result["warnings"].append(f"Event history 조회 실패 ({ev['eventID']}): {e}")
+        if record:
+            full.append(resolve.trim_event(record))
+        else:
+            result["manual"].append(_event_entry(ev, "이벤트가 커서 ID만 받았는데 Event history에서 원본을 찾지 못함"))
+    return full
+
+
+def find_lock_file(repo_root: Path) -> Optional[Path]:
+    """provider 버전을 레포와 맞추려고 쓰는 lock 파일. 설정의 루트 → 레포 맨 위 순서로 찾는다."""
+    try:
+        cfg = config.load(repo_root)
+    except config.ConfigError:
+        cfg = None
+    for directory in [repo_root / r.path for r in (cfg.roots if cfg else [])] + [repo_root]:
+        if (directory / ".terraform.lock.hcl").is_file():
+            return directory / ".terraform.lock.hcl"
+    return None
+
+
+def provider_types(root: Path) -> Set[str]:
+    """aws provider의 리소스 타입 목록."""
+    proc = terraform(["providers", "schema", "-json"], root)
+    if proc.returncode != 0:
+        raise Failed(f"terraform providers schema 실패:\n{tail(proc.stderr)}")
+    for name, schema in (json.loads(proc.stdout).get("provider_schemas") or {}).items():
+        if name.endswith("hashicorp/aws"):
+            return set((schema.get("resource_schemas") or {}).keys())
+    raise Failed("provider 스키마에 hashicorp/aws가 없음")
+
+
+def probe_imports(root: Path, candidates: List[dict]) -> Dict[int, str]:
+    """임시 루트에서 import와 generate-config-out을 시험한다. 실패한 후보의 순번 → 오류.
+
+    generate-config-out은 import에 성공한 리소스의 코드만 쓰므로, 코드가 없는 주소가 실패한 것이다.
+    """
+    if not candidates:
+        return {}
+    taken: Set[str] = set()
+    imports: Dict[str, str] = {}
+    index: Dict[str, int] = {}
+    for i, c in enumerate(candidates):
+        address = f"{c['tf_type']}.{hclutil.tf_name(c['name_hint'], c['tf_type'], taken)}"
+        imports[address], index[address] = c["import_id"], i
+    import_file, out = root / "probe_imports.tf", root / "probe.tf"
+    import_file.write_text(hclutil.import_blocks(imports.items()))
+    out.unlink(missing_ok=True)
+    try:
+        proc = terraform([*PLAN_ARGS, f"-generate-config-out={out.name}"], root)
+        generated = set(hclutil.resource_addresses(out.read_text())) if out.exists() else set()
+    finally:
+        for path in (import_file, out, root / "tfplan"):
+            path.unlink(missing_ok=True)
+    errors = resolve.import_errors(proc.stderr or proc.stdout, imports, generated)
+    return {index[address]: error for address, error in errors.items()}
+
+
+def _infer(context: str, by_id: Dict[str, dict], types: Set[str], account: str, known: Set[Tuple[str, str]],
+           result: dict, attempts: int, previous: Optional[dict] = None,
+           problems: Optional[List[str]] = None) -> Tuple[Optional[dict], Optional[resolve.Check]]:
+    """Claude에 묻고 검증한다. 문제가 있으면 문제 목록을 주고 다시 묻는다. 답을 못 받으면 (None, None)."""
+    answer, check = previous, None
+    for _ in range(attempts):
+        try:
+            answer = llm.infer(context, answer if problems else None, problems)
+        except llm.CleanupError as e:
+            result["warnings"].append(f"타입·import ID 추론 실패: {e}")
+            break
+        check = resolve.validate(answer, by_id, types, account, known)
+        if not check.problems:
+            break
+        problems = check.problem_text()
+    return answer, check
+
+
+def _settle(check: resolve.Check, events: Dict[str, dict], result: dict) -> List[dict]:
+    """검증 결과를 나눈다: 새 리소스 아님 → not_new, 막는 타입·못 찾음 → manual. 통과한 후보를 돌려준다."""
+    for s in check.skipped:
+        result["not_new"].append(_event_entry(events[s["event_id"]], s["reason"]))
+    for d in check.denied:
+        result["manual"].append(_event_entry(
+            events[d["event_id"]], f"`{d['tf_type']}`은(는) 비밀 값이 들어갈 수 있어 자동으로 옮기지 않음"))
+    accepted = check.accepted[:resolve.MAX_RESOURCES]
+    done = {c["event_id"] for c in accepted} | {s["event_id"] for s in check.skipped} \
+        | {d["event_id"] for d in check.denied}
+    for eid, ev in events.items():
+        if eid not in done:
+            reasons = [p for e, p in check.problems if e == eid] or check.problem_text() or ["답에 없음"]
+            result["manual"].append(_event_entry(ev, f"타입·import ID를 확정하지 못함: {reasons[0]}"))
+    return accepted
+
+
+def _drop_managed(candidates: List[dict], events: Dict[str, dict], result: dict) -> List[dict]:
+    """이미 어떤 state에 같은 타입·ID로 있는 후보는 뺀다 (지금은 드리프트를 다루지 않는다)."""
+    try:
+        located = locate_ids({c["import_id"] for c in candidates})
+    except Exception as e:
+        result["warnings"].append(f"state 버킷을 읽지 못해 이미 관리 중인지 확인하지 못함: {e}")
+        return candidates
+    keep = []
+    for c in candidates:
+        hits = [(key, address) for key, address, _ in located.get(c["import_id"], [])
+                if address.split("[", 1)[0].split(".")[-2] == c["tf_type"]]
+        if hits:
+            result["not_new"].append(_event_entry(
+                events[c["event_id"]], f"`{c['tf_type']}` {c['import_id']}: 이미 코드로 관리 중 ({hits[0][0]}: {hits[0][1]})"))
+        else:
+            keep.append(c)
+    return keep
+
+
+def resolve_events(change: dict, known: List[dict], repo_root: Path, result: dict) -> List[dict]:
+    """events에서 가져올 리소스를 찾는다. 찾지 못한 이벤트는 result["manual"]에 남긴다."""
+    account, scope = change["account"], change["region"]
+    full = fill_events(change.get("events") or [], scope, result)
+    if not full:
+        return []
+    if not llm.enabled():
+        result["manual"] += [_event_entry(ev, "Claude를 쓸 수 없어 타입과 import ID를 추론하지 못함 "
+                                              "(API 키 없음 또는 CONSOLE_TO_CODE_LLM=off)") for ev in full]
+        return []
+
+    by_id = {ev["eventID"]: ev for ev in full}
+    known_keys = {(r["tf_type"], r["import_id"]) for r in known}
+    context = resolve.build_context(account, scope, known, full)
+    with tempfile.TemporaryDirectory(prefix="console-to-code-resolve-") as tmp:
+        root = Path(tmp)
+        (root / "main.tf").write_text(DRAFT_TEMPLATE.format(
+            region=hclutil.hcl_string("us-east-1" if scope == "global" else scope),
+            account=hclutil.hcl_string(account)))
+        lock = find_lock_file(repo_root)
+        if lock:
+            shutil.copy(lock, root / ".terraform.lock.hcl")
+        init = terraform(["init", "-input=false", "-no-color"], root)
+        if init.returncode != 0:
+            raise Failed(f"추론용 terraform init 실패:\n{tail(init.stderr)}")
+        types = provider_types(root)
+
+        # 1) 추론과 검증
+        answer, check = _infer(context, by_id, types, account, known_keys, result, INFER_ATTEMPTS)
+        if check is None:
+            result["manual"] += [_event_entry(ev, "Claude가 타입과 import ID를 답하지 못함") for ev in full]
+            return []
+        candidates = _drop_managed(_settle(check, by_id, result), by_id, result)
+
+        # 2) import 시험. 실패한 이벤트는 오류를 주고 한 번 더 묻는다.
+        failures = probe_imports(root, candidates)
+        if failures:
+            failed = [candidates[i] for i in sorted(failures)]
+            candidates = [c for i, c in enumerate(candidates) if i not in failures]
+            problems = [f"{c['event_id']} {c['tf_type']} = {c['import_id']!r}: import 실패\n{failures[i]}"
+                        for i, c in zip(sorted(failures), failed)]
+            failed_events = {c["event_id"] for c in failed}
+            tried = known_keys | {(c["tf_type"], c["import_id"]) for c in candidates + failed}
+            _, retry = _infer(context, by_id, types, account, tried, result, 1, answer, problems)
+            again = [c for c in (retry.accepted if retry else []) if c["event_id"] in failed_events]
+            again = _drop_managed(again, by_id, result)
+            errors = probe_imports(root, again)
+            candidates += [c for i, c in enumerate(again) if i not in errors]
+            resolved = {c["event_id"] for c in candidates}
+            not_new = {s["event_id"] for s in (retry.skipped if retry else [])}
+            for c, i in zip(failed, sorted(failures)):
+                if c["event_id"] in resolved:
+                    continue
+                if c["event_id"] in not_new:
+                    reason = next(s["reason"] for s in retry.skipped if s["event_id"] == c["event_id"])  # type: ignore
+                    result["not_new"].append(_event_entry(by_id[c["event_id"]], reason))
+                else:
+                    first = failures[i].strip().splitlines()[0] if failures[i].strip() else "import 실패"
+                    result["manual"].append(_event_entry(
+                        by_id[c["event_id"]], f"`{c['tf_type']}` {c['import_id']} import 실패: {first}"))
+                resolved.add(c["event_id"])
+
+    return [{"tf_type": c["tf_type"], "import_id": c["import_id"], "arn": "", "name_hint": c["name_hint"],
+             "managed": False, "inferred": True, "event_id": c["event_id"],
+             "event_name": by_id[c["event_id"]].get("eventName", "")} for c in candidates]
+
+
 def codify_imported(change: dict, todo: List[dict], repo_root: Path, result: dict) -> None:
     """imported/<계정>/<범위>/ 루트에 리소스를 파일 하나로 만든다."""
     account, scope, stem = change["account"], change["region"], change["change_id"]
@@ -243,7 +474,7 @@ def codify_imported(change: dict, todo: List[dict], repo_root: Path, result: dic
         name = hclutil.tf_name(r.get("name_hint") or r["import_id"], r["tf_type"], taken)
         imports[f"{r['tf_type']}.{name}"] = r["import_id"]
     expected = set(imports)
-    result["resources"] = [{"address": a, "import_id": i} for a, i in imports.items()]
+    result["resources"] = [resource_entry(a, i, todo) for a, i in imports.items()]
 
     import_file = root / f"{stem}_imports.tf"
     gen_file = root / f"{stem}.tf"
@@ -483,7 +714,7 @@ def codify_module(change: dict, todo: List[dict], cfg: config.Config, repo_root:
             raise Fallback("기준 plan 실패 (이 루트를 CI에서 plan할 수 없음)",
                            [tail(base.stderr or base.stdout if shown is None else shown.stderr)])
         baseline = json.loads(shown.stdout)
-        _codify_module_files(change, root_cfg, root_dir, place, raw, own, located, ids, local_imports,
+        _codify_module_files(change, todo, root_cfg, root_dir, place, raw, own, located, ids, local_imports,
                              expected, full_expected, resource_file, import_file, plan_args, baseline,
                              before, repo_root, result)
     except BaseException:
@@ -493,7 +724,7 @@ def codify_module(change: dict, todo: List[dict], cfg: config.Config, repo_root:
         (root_dir / "tfplan").unlink(missing_ok=True)
 
 
-def _codify_module_files(change: dict, root_cfg: config.Root, root_dir: Path,
+def _codify_module_files(change: dict, todo: List[dict], root_cfg: config.Root, root_dir: Path,
                          place: placement.Placement, raw: str, own: Dict[str, Tuple[str, str]],
                          located: Dict[str, List[Tuple[str, str, str]]], ids: Set[str],
                          local_imports: Dict[str, str], expected: Set[str], full_expected: Set[str],
@@ -616,7 +847,7 @@ def _codify_module_files(change: dict, root_cfg: config.Root, root_dir: Path,
         module=place.module_name,
         file=rel(resource_file),
         changed_files=[rel(p) for p in state["changed"]],
-        resources=[{"address": a, "import_id": i} for a, i in imports],
+        resources=[resource_entry(a, i, todo) for a, i in imports],
         references=[{"literal": r.literal, "expression": r.expression or r.inner, "variable": r.var}
                     for r in refs if r.var in hclutil.variable_refs(best.hcl) or r.inner],
         drift=drift,
@@ -633,7 +864,7 @@ def main(argv: Optional[List[str]] = None) -> int:
 
     change = json.loads(Path(args.change).read_text())
     result: dict = {"change_id": change.get("change_id"), "status": "failed", "resources": [],
-                    "notes": [], "problems": [], "warnings": [], "attempts": 0}
+                    "notes": [], "problems": [], "warnings": [], "attempts": 0, "manual": [], "not_new": []}
     try:
         codify(change, Path(args.repo_root).resolve(), result)
     except Failed as e:

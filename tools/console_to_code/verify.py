@@ -16,6 +16,7 @@ FORBIDDEN_ARGUMENTS: Dict[str, Set[str]] = {
         "lifecycle_rule", "logging", "website", "cors_rule", "replication_configuration",
         "object_lock_configuration", "acceleration_status", "request_payer",
     },
+    "aws_route_table": {"route"},
 }
 
 ALLOWED_ACTIONS = (["no-op"], ["read"])
